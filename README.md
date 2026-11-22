@@ -60,6 +60,7 @@ Edit or re-upload a file on GitHub and Railway redeploys automatically. To chang
 | `EMBED_COLOR` | #C9A227 | Accent color |
 | `LOGO_URL` | server icon | Thumbnail image |
 | `TIMEZONE` | America/New_York | For dates and the reminder |
+| `GROQ_API_KEY` | | Free key from console.groq.com; adds a ✨ Fix spelling & grammar button |
 | `DRAFTS_CHANNEL_ID` | | Optional drafts channel (needs Message Content Intent) |
 
 ## Troubleshooting

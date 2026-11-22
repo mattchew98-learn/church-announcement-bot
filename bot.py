@@ -13,7 +13,9 @@ and deletes last week's announcements.
 """
 from __future__ import annotations
 
+import asyncio
 import datetime as dt
+import difflib
 import io
 import json
 import logging
@@ -60,6 +62,10 @@ _DAYS = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "su
 REMINDER_WEEKDAY = _DAYS.index(os.getenv("REMINDER_DAY", "saturday").strip().lower())
 _h, _m = (int(x) for x in os.getenv("REMINDER_TIME", "17:00").strip().split(":"))
 REMINDER_AT = dt.time(hour=_h, minute=_m, tzinfo=TZ)
+
+# Optional AI proofreading (free Groq API key from console.groq.com)
+GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
+GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b").strip()
 
 DIVIDER = "✦ ━━━━━━━━━━━━━━━━━━ ✦"
 FORM_FIELDS = ("week", "announcements", "events", "prayer", "verse")
@@ -426,6 +432,93 @@ def ping_description() -> str:
     return "nobody (pings are off)"
 
 
+# ───────────────────────────── AI proofreading (Groq) ──────────────────────
+PROOF_FIELDS = ("announcements", "events", "prayer")  # the week line and Bible verse are never touched
+PROOF_PROMPT = """You are a careful copy editor for a church's weekly announcements.
+Fix ONLY clear spelling, grammar, capitalization and punctuation mistakes.
+Do NOT change: the meaning or tone; names of people, groups or places; dates, times, prices, phone numbers,
+links or emails; emojis; Bible references; Korean or other non-English words; line breaks, blank lines,
+list markers or the order of lines. Do not add, remove, summarize or reword content.
+If a line is already correct, return it exactly as is.
+You receive a JSON object. Return a JSON object with exactly the same keys, each value being the corrected text."""
+
+
+class ProofreadError(Exception):
+    pass
+
+
+async def groq_proofread(draft: dict) -> dict:
+    """Return a corrected copy of the draft. Fields that fail safety checks are left unchanged."""
+    import aiohttp  # installed with discord.py
+
+    payload_in = {k: draft.get(k, "") for k in PROOF_FIELDS if (draft.get(k) or "").strip()}
+    if not payload_in:
+        return dict(draft)
+    body = {
+        "model": GROQ_MODEL,
+        "temperature": 0,
+        "response_format": {"type": "json_object"},
+        "messages": [
+            {"role": "system", "content": PROOF_PROMPT},
+            {"role": "user", "content": json.dumps(payload_in, ensure_ascii=False)},
+        ],
+    }
+    if GROQ_MODEL.startswith("openai/gpt-oss"):
+        body["reasoning_effort"] = "low"
+    try:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=45)) as session:
+            async with session.post(
+                "https://api.groq.com/openai/v1/chat/completions",
+                headers={"Authorization": f"Bearer {GROQ_API_KEY}"},
+                json=body,
+            ) as resp:
+                if resp.status == 429:
+                    raise ProofreadError("The free proofreading limit was reached. Try again in a little while.")
+                if resp.status >= 400:
+                    raise ProofreadError(f"The proofreading service returned an error ({resp.status}).")
+                data = await resp.json()
+        fixed = json.loads(data["choices"][0]["message"]["content"])
+    except ProofreadError:
+        raise
+    except (aiohttp.ClientError, asyncio.TimeoutError, KeyError, ValueError, TypeError) as e:
+        log.warning("Proofread failed: %s", e)
+        raise ProofreadError("I couldn't reach the proofreading service right now.")
+
+    result = dict(draft)
+    for key, original in payload_in.items():
+        new = fixed.get(key)
+        if not isinstance(new, str) or not new.strip():
+            continue
+        new = new.strip()
+        # Safety checks: keep the same lines and roughly the same length, or keep the original.
+        same_lines = len(original.strip().splitlines()) == len(new.splitlines())
+        ratio = len(new) / max(len(original), 1)
+        if same_lines and 0.8 <= ratio <= 1.25:
+            result[key] = new
+        else:
+            log.info("Proofread change to %s rejected by safety check", key)
+    return result
+
+
+def describe_changes(before: dict, after: dict, limit: int = 12) -> list[str]:
+    changes = []
+    for key in PROOF_FIELDS:
+        a, b = (before.get(key) or "").split(), (after.get(key) or "").split()
+        for op, i1, i2, j1, j2 in difflib.SequenceMatcher(a=a, b=b, autojunk=False).get_opcodes():
+            if op == "equal":
+                continue
+            old, new = " ".join(a[i1:i2]), " ".join(b[j1:j2])
+            if op == "replace":
+                changes.append(f"~~{_cut(old, 60)}~~ → **{_cut(new, 60)}**")
+            elif op == "insert":
+                changes.append(f"added **{_cut(new, 60)}**")
+            else:
+                changes.append(f"removed ~~{_cut(old, 60)}~~")
+    if len(changes) > limit:
+        changes = changes[:limit] + [f"…and {len(changes) - limit} more"]
+    return changes
+
+
 # ───────────────────────────── Permissions ─────────────────────────────────
 async def user_can_post(client: discord.Client, user: discord.abc.User) -> bool:
     """Admins (Manage Server) and the poster role. Works in the server and in DMs."""
@@ -511,13 +604,15 @@ PREVIEW_NOTE = (
 BUTTONS = {
     "post": ("Post", "✅", discord.ButtonStyle.success),
     "edit": ("Edit", "✏️", discord.ButtonStyle.primary),
+    "fix": ("Fix spelling & grammar", "✨", discord.ButtonStyle.secondary),
+    "orig": ("Use my original", "↩️", discord.ButtonStyle.secondary),
     "cancel": ("Cancel", None, discord.ButtonStyle.secondary),
 }
 
 
 class AnnounceButton(
     discord.ui.DynamicItem[discord.ui.Button],
-    template=r"announce:(?P<action>post|edit|cancel):(?P<version>\d+)",
+    template=r"announce:(?P<action>post|edit|fix|orig|cancel):(?P<version>\d+)",
 ):
     """Buttons that keep working even if the bot restarts."""
 
@@ -544,6 +639,9 @@ class AnnounceButton(
 
         if self.action == "edit":
             return await interaction.response.send_modal(AnnouncementModal(draft))
+
+        if self.action in ("fix", "orig"):
+            return await self.proofread_or_restore(interaction, state, draft)
 
         if self.action == "cancel":
             return await interaction.response.edit_message(
@@ -572,17 +670,69 @@ class AnnounceButton(
         )
 
 
-def preview_view(version: int) -> discord.ui.View:
+    async def proofread_or_restore(self, interaction: discord.Interaction, state: dict, draft: dict):
+        ephemeral = bool(interaction.message and interaction.message.flags.ephemeral)
+        if self.action == "orig":
+            original = state.get("original_draft")
+            if not original:
+                return await interaction.response.send_message("I don't have the original saved anymore.", ephemeral=True)
+            await interaction.response.edit_message(content="↩️ Switched back to your original wording.", embeds=[], view=None)
+            version = store_draft(original)
+            return await send_preview_followup(interaction, original, version, ephemeral=ephemeral)
+
+        await interaction.response.edit_message(content="✨ Checking spelling and grammar…", embeds=[], view=None)
+        try:
+            fixed = await groq_proofread(draft)
+        except ProofreadError as e:
+            version = store_draft(draft)
+            await interaction.edit_original_response(content=f"⚠️ {e}")
+            return await send_preview_followup(interaction, draft, version, ephemeral=ephemeral,
+                                               extra="Here's your preview, unchanged. You can still post it.")
+        changes = describe_changes(draft, fixed)
+        if not changes:
+            await interaction.edit_original_response(content="✨ Checked. No mistakes found! 🎉")
+            version = store_draft(draft)
+            return await send_preview_followup(interaction, draft, version, ephemeral=ephemeral)
+
+        await interaction.edit_original_response(content="✨ Checked. Here's what I'd fix:\n" + "\n".join(f"• {c}" for c in changes))
+        version = store_draft(fixed)
+        st = load_state()
+        st["original_draft"] = draft
+        save_state(st)
+        await send_preview_followup(interaction, fixed, version, ephemeral=ephemeral, corrected=True,
+                                    extra="**Corrected preview.** Tap **Use my original** if you prefer your wording.")
+
+
+def preview_view(version: int, corrected: bool = False) -> discord.ui.View:
     view = discord.ui.View(timeout=None)
-    for action in BUTTONS:
+    actions = ["post", "edit"]
+    if corrected:
+        actions.append("orig")
+    elif GROQ_API_KEY:
+        actions.append("fix")
+    actions.append("cancel")
+    for action in actions:
         view.add_item(AnnounceButton(action, version))
     return view
 
 
-def preview_parts(client, draft, author, version):
+def preview_parts(client, draft, author, version, corrected: bool = False):
     groups = group_embeds(build_embeds(draft, author, guild_icon(client)))
     note = PREVIEW_NOTE.format(channel=CHANNEL_ID, ping=ping_description())
-    return note, groups, preview_view(version)
+    return note, groups, preview_view(version, corrected)
+
+
+async def send_preview_followup(interaction: discord.Interaction, draft: dict, version: int, *,
+                                ephemeral: bool, extra: str = "", corrected: bool = False):
+    note, groups, view = preview_parts(interaction.client, draft, interaction.user.display_name, version, corrected)
+    note = f"{extra}\n{note}".strip()
+    for i, group in enumerate(groups):
+        kwargs = dict(embeds=group, ephemeral=ephemeral)
+        if i == 0:
+            kwargs["content"] = note
+        if i == len(groups) - 1:
+            kwargs["view"] = view
+        await interaction.followup.send(**kwargs)
 
 
 async def preview_for_interaction(interaction: discord.Interaction, draft: dict, version: int, extra: str = ""):
@@ -837,6 +987,7 @@ async def announce_remove(interaction: discord.Interaction):
     state = load_state()
     removed = await delete_old_posts(channel, bot.user.id, set(), state.get("message_ids", []))
     state["message_ids"] = []
+    state.pop("last_posted_at", None)  # nothing is posted now, so the weekly reminder should go out
     save_state(state)
     await interaction.followup.send(f"🗑️ Removed {removed} message(s) from <#{CHANNEL_ID}>.", ephemeral=True)
 

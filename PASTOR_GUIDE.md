@@ -13,6 +13,7 @@ or tap **Start from last week** to edit last week's in a form.
 3. The bot replies with a **preview** of how it will look:
    - ✅ **Post**: publishes it to #announcements, notifies everyone, and removes last week's
    - ✏️ **Edit**: opens a form so you can fix anything
+   - ✨ **Fix spelling & grammar**: shows a corrected version and what changed (you can go back with **Use my original**)
    - **Cancel**: nothing gets posted
 
 That's it. Nobody sees anything until you press **Post**.
